@@ -301,23 +301,175 @@ impl Projection<'_> {
     }
 }
 
-fn accumulate(
+fn accumulate<T: Slots>(
     relation: &BinaryCircuit,
-    coefficients: &mut [Gf],
-    derived: &mut [Gf],
+    coefficients: &mut T,
+    derived: &mut T,
     affine: &Affine,
     weight: Gf,
-) -> Gf {
+) -> Option<Gf> {
     for wire in relation.wires(affine) {
         match wire {
-            Wire::Witness(slot) => coefficients[slot as usize] += weight,
-            Wire::Derived(index) => derived[index as usize] += weight,
+            Wire::Witness(slot) => coefficients.add(slot as usize, weight)?,
+            Wire::Derived(index) => derived.add(index as usize, weight)?,
         }
     }
-    if affine.constant() {
-        weight
-    } else {
-        Gf::ZERO
+    Some(if affine.constant() { weight } else { Gf::ZERO })
+}
+
+// A contiguous gate range usually touches a small fraction of the circuit.
+// Store only the pages it needs. On highly connected circuits, limit the
+// total scratch to four dense copies (rounded to pages per block) and retry
+// serially if a block exceeds its share.
+const PAGE: usize = 1024;
+struct Pages {
+    pages: Vec<Option<Box<[Gf; PAGE]>>>,
+    remaining: usize,
+}
+
+impl Pages {
+    fn new(len: usize, blocks: usize) -> Self {
+        let pages = len.div_ceil(PAGE);
+        Self {
+            pages: (0..pages).map(|_| None).collect(),
+            remaining: (4 * pages).div_ceil(blocks),
+        }
+    }
+}
+
+trait Slots {
+    fn add(&mut self, slot: usize, weight: Gf) -> Option<()>;
+}
+
+impl Slots for Vec<Gf> {
+    #[inline]
+    fn add(&mut self, slot: usize, weight: Gf) -> Option<()> {
+        self[slot] += weight;
+        Some(())
+    }
+}
+
+impl Slots for Pages {
+    #[inline]
+    fn add(&mut self, slot: usize, weight: Gf) -> Option<()> {
+        let entry = &mut self.pages[slot / PAGE];
+        let page = match entry {
+            Some(p) => p,
+            None => {
+                self.remaining = self.remaining.checked_sub(1)?;
+                entry.insert(Box::new([Gf::ZERO; PAGE]))
+            }
+        };
+        page[slot % PAGE] += weight;
+        Some(())
+    }
+}
+
+struct GateProjection<'a> {
+    relation: &'a BinaryCircuit,
+    weights: &'a GateWeights,
+    products: &'a GateWeights,
+    eta: Gf,
+}
+
+impl GateProjection<'_> {
+    fn gates<T: Slots>(
+        &self,
+        range: std::ops::Range<usize>,
+        bits: &mut T,
+        derived: &mut T,
+    ) -> Option<Gf> {
+        let mut target = Gf::ZERO;
+        let mut product = self
+            .relation
+            .products
+            .partition_point(|&i| (i as usize) < range.start);
+        for i in range {
+            let gate = &self.relation.gates[i];
+            let weight = self.weights.at(i);
+            bits.add(gate.output as usize, weight)?;
+            target += accumulate(self.relation, bits, derived, &gate.linear, weight)?;
+            if let Some([left, right]) = &gate.product {
+                debug_assert_eq!(self.relation.products[product] as usize, i);
+                let product_weight = self.products.at(product);
+                target += accumulate(self.relation, bits, derived, left, product_weight)?;
+                target += accumulate(
+                    self.relation,
+                    bits,
+                    derived,
+                    right,
+                    product_weight * (self.eta * weight),
+                )?;
+                product += 1;
+            }
+        }
+        Some(target)
+    }
+
+    fn serial(&self) -> (Vec<Gf>, Gf) {
+        let mut bits = vec![Gf::ZERO; self.relation.bits];
+        let mut derived = vec![Gf::ZERO; self.relation.derived.len()];
+        let mut target = self
+            .gates(0..self.relation.gates.len(), &mut bits, &mut derived)
+            .unwrap();
+        for (i, affine) in self.relation.derived.iter().enumerate().rev() {
+            let weight = derived[i];
+            target += accumulate(self.relation, &mut bits, &mut derived, affine, weight).unwrap();
+        }
+        (bits, target)
+    }
+
+    fn parallel(&self, block: usize) -> Option<(Vec<Gf>, Gf)> {
+        let n = self.relation.gates.len();
+        // Substitution is linear. Push only this block's gate contributions
+        // through the derived expressions, including any shared with other
+        // blocks, then add the results. No assumptions about disjoint wires.
+        let blocks = n.div_ceil(block);
+        let partials = (0..blocks)
+            .into_par_iter()
+            .rev()
+            .map(|b| {
+                let mut bits = Pages::new(self.relation.bits, blocks);
+                let mut derived = Pages::new(self.relation.derived.len(), blocks);
+                let mut target =
+                    self.gates(b * block..n.min((b + 1) * block), &mut bits, &mut derived)?;
+                for page in (0..derived.pages.len()).rev() {
+                    if derived.pages[page].is_none() {
+                        continue;
+                    }
+                    let end = self.relation.derived.len().min((page + 1) * PAGE);
+                    for i in (page * PAGE..end).rev() {
+                        let weight = derived.pages[page].as_ref().unwrap()[i % PAGE];
+                        if weight != Gf::ZERO {
+                            target += accumulate(
+                                self.relation,
+                                &mut bits,
+                                &mut derived,
+                                &self.relation.derived[i],
+                                weight,
+                            )?;
+                        }
+                    }
+                }
+                Some((bits, target))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut bits = vec![Gf::ZERO; self.relation.bits];
+        #[cfg(feature = "multicore")]
+        let chunks = bits.par_chunks_mut(PAGE);
+        #[cfg(not(feature = "multicore"))]
+        let chunks = bits.chunks_mut(PAGE);
+        chunks.enumerate().for_each(|(i, out)| {
+            for (pages, _) in &partials {
+                if let Some(page) = &pages.pages[i] {
+                    for (dst, &src) in out.iter_mut().zip(page.iter()) {
+                        *dst += src;
+                    }
+                }
+            }
+        });
+        let target = partials.iter().fold(Gf::ZERO, |t, (_, x)| t + *x);
+        Some((bits, target))
     }
 }
 
@@ -342,56 +494,29 @@ fn project(
     let columns = first / rows..end.div_ceil(rows);
     // Sum contributions to each circuit slot before projecting the slots
     // to packed addresses. Multiple forms often reference the same slot.
-    let mut binary_coefficients = vec![Gf::ZERO; relation.bits];
-    let mut derived = vec![Gf::ZERO; relation.derived.len()];
     let mut product_weights = GateWeights::factored(point);
     // Both product projections use eta times the product equality weight.
     for weight in &mut product_weights.hi {
         *weight *= eta;
     }
-    let mut product = 0;
-    for (i, gate) in relation.gates.iter().enumerate() {
-        let weight = weights.at(i);
-        binary_coefficients[gate.output as usize] += weight;
-        target += accumulate(
-            relation,
-            &mut binary_coefficients,
-            &mut derived,
-            &gate.linear,
-            weight,
-        );
-        if let Some([left, right]) = &gate.product {
-            debug_assert_eq!(relation.products[product] as usize, i);
-            let product_weight = product_weights.at(product);
-            target += accumulate(
-                relation,
-                &mut binary_coefficients,
-                &mut derived,
-                left,
-                product_weight,
-            );
-            target += accumulate(
-                relation,
-                &mut binary_coefficients,
-                &mut derived,
-                right,
-                product_weight * (eta * weight),
-            );
-            product += 1;
-        }
-    }
-    // Substitute each derived definition once in reverse construction order.
-    for (i, affine) in relation.derived.iter().enumerate().rev() {
-        let weight = derived[i];
-        target += accumulate(
-            relation,
-            &mut binary_coefficients,
-            &mut derived,
-            affine,
-            weight,
-        );
-    }
-    drop(derived);
+    let projection = GateProjection {
+        relation,
+        weights,
+        products: &product_weights,
+        eta,
+    };
+    let n = relation.gates.len();
+    let workers = crate::multicore::current_num_threads();
+    // Keep the dense path on one worker and small circuits. Limit task
+    // count because shared definitions may be visited by multiple tasks.
+    let (binary_coefficients, correction) = if workers > 1 && n >= 65536 {
+        projection
+            .parallel(n.div_ceil((workers * 4).min(32)).max(16384))
+            .unwrap_or_else(|| projection.serial())
+    } else {
+        projection.serial()
+    };
+    target += correction;
 
     let mut coefficients = Projection {
         rows: columns.clone().map(|_| vec![Gf::ZERO; rows]).collect(),
@@ -444,6 +569,37 @@ fn project(
 mod tests {
     use super::*;
     use crate::plonk::hinoki::BinaryCircuitBuilder;
+
+    #[test]
+    fn shared_projection_matches_serial() {
+        let mut builder = BinaryCircuitBuilder::new();
+        let a = builder.input().unwrap();
+        let b = builder.input().unwrap();
+        let one = crate::plonk::hinoki::BinaryWire::constant(true);
+        let d = builder
+            .derive(a.clone().xor(&b).unwrap().xor(&one).unwrap())
+            .unwrap();
+        let mut x = b;
+        for i in 0..(PAGE + 13) {
+            let mix = builder.derive(x.clone().xor(&d).unwrap()).unwrap();
+            let prod = (i % 3 != 0).then(|| [mix.clone(), a.clone()]);
+            x = builder.assign(mix.xor(&one).unwrap(), prod).unwrap();
+        }
+        let relation = builder.build();
+        let weights = GateWeights::factored(&[Gf::from_bits(0xab); 11]);
+        let products = GateWeights::factored(&[Gf::from_bits(0x97); 11]);
+        let projection = GateProjection {
+            relation: &relation,
+            weights: &weights,
+            products: &products,
+            eta: Gf::from_bits(77),
+        };
+        let expected = projection.serial();
+        assert!(projection.parallel(31).is_none());
+        for block in [257, PAGE, PAGE + 13] {
+            assert_eq!(projection.parallel(block).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn streamed_binary_products_match_dense_rounds() {
